@@ -243,3 +243,308 @@ fn kimi_oversized_sparse_wire_file_returns_empty_result_without_panic() {
 
     assert!(scan_storage(&storage).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// kimi-code (current `~/.kimi-code/sessions`) format
+// ---------------------------------------------------------------------------
+
+fn kimi_code_storage(tmp: &TempDir) -> PathBuf {
+    let storage = tmp.path().join(".kimi-code/sessions");
+    fs::create_dir_all(&storage).unwrap();
+    storage
+}
+
+fn write_modern_wire(
+    storage: &Path,
+    wd_slug: &str,
+    session_uuid: &str,
+    agent: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    let session_dir = storage.join(wd_slug).join(session_uuid);
+    let agent_dir = session_dir.join("agents").join(agent);
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(
+        session_dir.join("state.json"),
+        r#"{"title":"研究 continues 项目","workDir":"/workspace/kimi-code-project"}"#,
+    )
+    .unwrap();
+    let wire_path = agent_dir.join("wire.jsonl");
+    fs::write(&wire_path, bytes).unwrap();
+    wire_path
+}
+
+fn write_modern_wire_without_state(
+    storage: &Path,
+    wd_slug: &str,
+    session_uuid: &str,
+    agent: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    let agent_dir = storage
+        .join(wd_slug)
+        .join(session_uuid)
+        .join("agents")
+        .join(agent);
+    fs::create_dir_all(&agent_dir).unwrap();
+    let wire_path = agent_dir.join("wire.jsonl");
+    fs::write(&wire_path, bytes).unwrap();
+    wire_path
+}
+
+fn scan_modern_storage(
+    storage: &Path,
+) -> Vec<coding_agent_search::connectors::NormalizedConversation> {
+    let connector = KimiConnector::new();
+    let ctx = ScanContext::with_roots(
+        PathBuf::new(),
+        vec![ScanRoot::local(storage.to_path_buf())],
+        None,
+    );
+    connector
+        .scan(&ctx)
+        .expect("kimi-code scan should not panic")
+}
+
+/// Desensitized sample trimmed from a real kimi-code wire.jsonl: covers user
+/// message, think part, text part, tool.call, tool.result, and compaction.
+const MODERN_WIRE_SAMPLE: &str = r#"{"type":"metadata","protocol_version":"1.4","created_at":1782968169532}
+{"type":"config.update","profileName":"agent","time":1782968169532}
+{"type":"turn.prompt","input":[{"type":"text","text":"duplicate carrier, must be ignored"}],"time":1782968169540}
+{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"帮我研究一下 continues 这个项目"}]},"time":1782968169541}
+{"type":"context.append_loop_event","event":{"type":"step.begin","uuid":"c6b2f9b4","turnId":"0","step":1},"time":1782968169550}
+{"type":"context.append_loop_event","event":{"type":"content.part","uuid":"fd3fca7e","turnId":"0","step":1,"part":{"type":"think","think":"先读 README 再总结要点"}},"time":1782968169551}
+{"type":"context.append_loop_event","event":{"type":"content.part","uuid":"5c914f10","turnId":"0","step":1,"part":{"type":"text","text":"我来看一下这个项目的 README。"}},"time":1782968169552}
+{"type":"context.append_loop_event","event":{"type":"tool.call","uuid":"tool_1","turnId":"0","step":1,"toolCallId":"tool_1","name":"FetchURL","args":{"url":"https://example.com/readme"}},"time":1782968169553}
+{"type":"context.append_loop_event","event":{"type":"tool.result","parentUuid":"tool_1","toolCallId":"tool_1","result":{"output":"README 正文：continues 用来在 Agent 之间搬运会话"}},"time":1782968169554}
+{"type":"usage.record","model":"kimi-code/kimi-for-coding","usage":{"output":42},"time":1782968169555}
+{"type":"context.apply_compaction","summary":"压缩摘要：已读取 README 并总结要点","time":1782968169600}
+"#;
+
+#[test]
+fn kimi_code_modern_format_parses_all_event_kinds() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    let wire_path = write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "9b47947c-0000-4000-8000-000000000000",
+        "main",
+        MODERN_WIRE_SAMPLE.as_bytes(),
+    );
+
+    let convs = scan_modern_storage(&storage);
+    assert_eq!(convs.len(), 1);
+    let conv = &convs[0];
+    assert_eq!(conv.agent_slug, "kimi");
+    assert_eq!(
+        conv.external_id.as_deref(),
+        Some("9b47947c-0000-4000-8000-000000000000/main")
+    );
+    assert_eq!(conv.title.as_deref(), Some("研究 continues 项目"));
+    assert_eq!(
+        conv.workspace,
+        Some(PathBuf::from("/workspace/kimi-code-project"))
+    );
+    assert_eq!(conv.source_path, wire_path);
+    // Time bounds track every line's `time` (including skipped event types),
+    // matching the legacy connector's behavior.
+    assert_eq!(conv.started_at, Some(1_782_968_169_532));
+    assert_eq!(conv.ended_at, Some(1_782_968_169_600));
+    assert_eq!(
+        conv.metadata["sessionId"],
+        "9b47947c-0000-4000-8000-000000000000"
+    );
+    assert_eq!(conv.metadata["agentName"], "main");
+
+    // turn.prompt duplicate, config/usage/step/usage.record events skipped.
+    assert_eq!(conv.messages.len(), 5);
+
+    let user = &conv.messages[0];
+    assert_eq!(user.role, "user");
+    assert!(user.content.contains("帮我研究一下 continues"));
+
+    let text = &conv.messages[1];
+    assert_eq!(text.role, "assistant");
+    assert!(text.content.contains("README"));
+    // think must stay out of indexed content but remain available in extra.
+    assert!(!text.content.contains("先读 README 再总结"));
+    assert!(
+        text.extra["think"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("先读 README 再总结")
+    );
+
+    let tool_call = &conv.messages[2];
+    assert_eq!(tool_call.role, "assistant");
+    assert!(tool_call.content.contains("[Tool: FetchURL]"));
+    assert!(tool_call.content.contains("https://example.com/readme"));
+    assert_eq!(tool_call.invocations.len(), 1);
+    assert_eq!(tool_call.invocations[0].kind, "tool");
+    assert_eq!(tool_call.invocations[0].name, "FetchURL");
+    assert_eq!(tool_call.invocations[0].call_id.as_deref(), Some("tool_1"));
+    assert_eq!(
+        tool_call.invocations[0].arguments,
+        Some(serde_json::json!({"url": "https://example.com/readme"}))
+    );
+
+    let tool_result = &conv.messages[3];
+    assert_eq!(tool_result.role, "tool");
+    assert!(tool_result.content.contains("[Tool output: tool_1]"));
+    assert!(
+        tool_result
+            .content
+            .contains("continues 用来在 Agent 之间搬运会话")
+    );
+
+    let compaction = &conv.messages[4];
+    assert_eq!(compaction.role, "assistant");
+    assert!(compaction.content.contains("压缩摘要"));
+
+    for (idx, message) in conv.messages.iter().enumerate() {
+        assert_eq!(message.idx, idx as i64);
+    }
+}
+
+#[test]
+fn kimi_code_modern_format_scans_sub_agents() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-multi",
+        "main",
+        MODERN_WIRE_SAMPLE.as_bytes(),
+    );
+    write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-multi",
+        "agent-1",
+        br#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"sub agent task"}]},"time":1782968169541}
+"#,
+    );
+
+    let convs = scan_modern_storage(&storage);
+    assert_eq!(convs.len(), 2);
+    let mut ids: Vec<_> = convs
+        .iter()
+        .filter_map(|c| c.external_id.as_deref())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["sess-multi/agent-1", "sess-multi/main"]);
+}
+
+#[test]
+fn kimi_code_modern_format_title_falls_back_to_first_user_message() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    write_modern_wire_without_state(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-no-state",
+        "main",
+        MODERN_WIRE_SAMPLE.as_bytes(),
+    );
+
+    let convs = scan_modern_storage(&storage);
+    assert_eq!(convs.len(), 1);
+    assert_eq!(
+        convs[0].title.as_deref(),
+        Some("帮我研究一下 continues 这个项目")
+    );
+    assert_eq!(convs[0].workspace, None);
+}
+
+#[test]
+fn kimi_code_modern_format_skips_unknown_types_and_malformed_lines() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    let wire = r#"{"type":"metadata","protocol_version":"1.9","created_at":1782968169532}
+{"type":"some.future.event","payload":{"x":1},"time":1782968169540}
+{ not valid json
+{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"valid user message"}]},"time":1782968169541}
+{"type":"llm.request","messages":[],"time":1782968169542}
+"#;
+    write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-forward-compat",
+        "main",
+        wire.as_bytes(),
+    );
+
+    let convs = scan_modern_storage(&storage);
+    assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].messages.len(), 1);
+    assert_eq!(convs[0].messages[0].role, "user");
+}
+
+#[test]
+fn kimi_code_modern_format_truncates_oversized_tool_output() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    let big_output = "x".repeat(200 * 1024);
+    let wire = format!(
+        "{}\n{}\n",
+        r#"{"type":"context.append_loop_event","event":{"type":"tool.call","toolCallId":"tool_big","name":"Bash","args":{"command":"ls"}},"time":1782968169541}"#,
+        format!(
+            r#"{{"type":"context.append_loop_event","event":{{"type":"tool.result","toolCallId":"tool_big","result":{{"output":"{big_output}"}}}},"time":1782968169542}}"#
+        )
+    );
+    write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-big-output",
+        "main",
+        wire.as_bytes(),
+    );
+
+    let convs = scan_modern_storage(&storage);
+    assert_eq!(convs.len(), 1);
+    let result_msg = &convs[0].messages[1];
+    assert_eq!(result_msg.role, "tool");
+    assert!(
+        result_msg
+            .content
+            .contains("[truncated 73728 additional chars from tool output]")
+    );
+    assert!(result_msg.content.len() < 140 * 1024);
+}
+
+#[test]
+fn kimi_code_modern_discovery_covers_scan_sources() {
+    let tmp = TempDir::new().unwrap();
+    let storage = kimi_code_storage(&tmp);
+    write_modern_wire(
+        &storage,
+        "wd_example_0123456789ab",
+        "sess-discovery",
+        "main",
+        MODERN_WIRE_SAMPLE.as_bytes(),
+    );
+
+    let connector = KimiConnector::new();
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![ScanRoot::local(storage.clone())], None);
+    let discovered = connector
+        .discover_source_files(&ctx)
+        .expect("discovery should succeed");
+    let discovered_paths: std::collections::HashSet<_> =
+        discovered.iter().map(|s| s.source_path.clone()).collect();
+    let scanned = connector.scan(&ctx).expect("scan should succeed");
+    assert!(!scanned.is_empty());
+    for conv in &scanned {
+        assert!(
+            discovered_paths.contains(&conv.source_path),
+            "discovery should include scanned source {}",
+            conv.source_path.display()
+        );
+    }
+    // The state.json sidecar must be discovered as metadata next to the wire log.
+    assert!(discovered.iter().any(|s| {
+        s.role == coding_agent_search::connectors::DiscoveredSourceRole::MetadataSidecar
+            && s.source_path.ends_with("state.json")
+    }));
+}

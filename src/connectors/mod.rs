@@ -2,7 +2,8 @@
 //!
 //! Most connector implementations live in `franken_agent_detection`.
 //! This module provides re-export stubs plus the CASS-specific Codex enrichment
-//! wrapper used by every connector factory exposed to the indexer.
+//! and Kimi modern-format wrappers used by the connector factories exposed to
+//! the indexer.
 
 use std::fs;
 use std::io;
@@ -229,11 +230,18 @@ fn codex_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(codex::CodexConnector::new())
 }
 
+fn kimi_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(kimi::KimiConnector::new())
+}
+
 /// Return connector factories with CASS-specific wrappers applied.
 ///
-/// Non-Codex factories remain exactly the upstream FAD factories. Codex must
+/// Non-Codex/Kimi factories remain exactly the upstream FAD factories. Codex must
 /// pass through CASS's enrichment wrapper so modern `function_call` arguments
 /// reach the production indexer instead of remaining placeholder-only content.
+/// Kimi must pass through CASS's wrapper so the current kimi-code layout
+/// (`~/.kimi-code/sessions/**/agents/*/wire.jsonl`) is scanned alongside the
+/// legacy `~/.kimi` format handled by the upstream connector.
 #[must_use]
 pub fn get_connector_factories() -> Vec<(&'static str, ConnectorFactory)> {
     franken_agent_detection::get_connector_factories()
@@ -241,6 +249,8 @@ pub fn get_connector_factories() -> Vec<(&'static str, ConnectorFactory)> {
         .map(|(name, factory)| {
             if name == "codex" {
                 (name, codex_connector_factory as ConnectorFactory)
+            } else if name == "kimi" {
+                (name, kimi_connector_factory as ConnectorFactory)
             } else {
                 (name, factory)
             }
