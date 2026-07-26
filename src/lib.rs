@@ -1129,8 +1129,8 @@ pub enum Commands {
         data_dir: Option<PathBuf>,
     },
     /// Resolve a session path into a ready-to-run resume command for its
-    /// native harness (Claude Code, Codex, OpenCode, pi_agent, Gemini,
-    /// Antigravity).
+    /// native harness (Claude Code, Codex, OpenCode, Kimi Code, pi_agent,
+    /// Gemini, Antigravity).
     ///
     /// By default, the resolved command is printed to stdout, one
     /// argv token per line, so the caller can wrap it however they like:
@@ -1151,6 +1151,7 @@ pub enum Commands {
                 \x20 claude | claude-code | claude_code\n\
                 \x20 codex\n\
                 \x20 opencode\n\
+                \x20 kimi | kimi-code | kimi_code  (resume via `kimi --session <uuid>`)\n\
                 \x20 pi_agent | pi-agent     (let path inference pick `pi` vs `omp`)\n\
                 \x20 pi                      (force the pi-mono binary)\n\
                 \x20 omp | oh-my-pi | ohmypi (force the Oh My Pi binary)\n\
@@ -89392,6 +89393,8 @@ fn detect_resume_agent(path: &Path, agent_override: Option<&str>) -> CliResult<D
         let (slug, binary_hint): (&'static str, Option<&'static str>) = match normalized.as_str() {
             "claude" | "claude_code" | "claude-code" => ("claude", None),
             "codex" => ("codex", None),
+            // Kimi Code: resume via `kimi --session <uuid>`.
+            "kimi" | "kimi_code" | "kimi-code" => ("kimi", None),
             "opencode" => ("opencode", None),
             // Generic "pi_agent" / "pi-agent": let path inference pick the binary.
             "pi_agent" | "pi-agent" => ("pi_agent", None),
@@ -89408,7 +89411,7 @@ fn detect_resume_agent(path: &Path, agent_override: Option<&str>) -> CliResult<D
                     code: 2,
                     kind: CliErrorKind::InvalidAgent.kind_str(),
                     message: format!(
-                        "unknown --agent value '{other}'; expected one of: claude, codex, opencode, pi_agent, pi, omp, gemini, antigravity"
+                        "unknown --agent value '{other}'; expected one of: claude, codex, opencode, kimi, pi_agent, pi, omp, gemini, antigravity"
                     ),
                     hint: None,
                     retryable: false,
@@ -89447,6 +89450,17 @@ fn detect_resume_agent(path: &Path, agent_override: Option<&str>) -> CliResult<D
             binary_hint: None,
             is_override: false,
             reason: "path contains .codex/sessions".to_string(),
+        });
+    }
+    // Kimi Code sessions live under `.kimi-code/sessions` locally; remote
+    // mirrors rewrite the root to `.kimi-code_sessions_<hash>`, so match the
+    // `.kimi-code` prefix rather than the full canonical segment.
+    if path_str.contains(".kimi-code") {
+        return Ok(DetectedAgent {
+            slug: "kimi",
+            binary_hint: None,
+            is_override: false,
+            reason: "path contains .kimi-code".to_string(),
         });
     }
     if path_str.contains("opencode.db")
@@ -89959,6 +89973,51 @@ fn resolve_resume_target(path: &Path, agent_override: Option<&str>) -> CliResult
                 agent: "antigravity",
                 argv: vec!["agy".into(), "--conversation".into(), uuid.clone()],
                 session_id: Some(uuid),
+                detection_reason,
+            })
+        }
+        "kimi" => {
+            // Kimi Code sessions live at
+            // `<...>/.kimi-code/sessions/<wd>/session_<uuid>/agents/<agent>/wire.jsonl`;
+            // the resumable id is the `session_<uuid>` directory component
+            // (prefix stripped), matching `kimi --session <uuid>`. Remote
+            // mirrors only add leading components, so a component scan works
+            // for both local and mirrored paths.
+            let component = path
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .find(|name| name.starts_with("session_"))
+                .ok_or_else(|| CliError {
+                    code: 5,
+                    kind: CliErrorKind::SessionIdNotFound.kind_str(),
+                    message: format!(
+                        "cannot derive Kimi Code session id from '{}'",
+                        path.display()
+                    ),
+                    hint: Some(
+                        "Expected path shape: '<...>/.kimi-code/sessions/<wd>/session_<uuid>/agents/<agent>/wire.jsonl'."
+                            .into(),
+                    ),
+                    retryable: false,
+                })?;
+            let uuid = component.trim_start_matches("session_");
+            if !is_override && !looks_like_session_uuid(uuid) {
+                return Err(CliError {
+                    code: 5,
+                    kind: CliErrorKind::SessionIdNotFound.kind_str(),
+                    message: format!(
+                        "path component '{component}' does not carry a Kimi Code session UUID (expected session_ followed by 8-4-4-4-12 hex)"
+                    ),
+                    hint: Some(
+                        "Pass `--agent kimi` to bypass this check if the id is correct.".into(),
+                    ),
+                    retryable: false,
+                });
+            }
+            Ok(ResumeTarget {
+                agent: "kimi",
+                argv: vec!["kimi".into(), "--session".into(), uuid.to_string()],
+                session_id: Some(uuid.to_string()),
                 detection_reason,
             })
         }
